@@ -248,3 +248,41 @@ def test_save_file_when_hard_links_are_unavailable(fake, tmp_path, monkeypatch, 
     anyio.run(run)
 
 
+def test_api_get_validates_paths_before_sending_requests(fake, tmp_path):
+    base, server = fake
+    write_session(tmp_path, base, "tok-1")
+
+    async def run() -> None:
+        async with Client(params(tmp_path, base)) as client:
+            start = len(server.calls)
+            invalid_paths = {
+                f"{base}/learn/api/public/v1/users/me",
+                "//example.test/learn/api/public/v1/users/me",
+                "/learn/api//users/me",
+                "/learn/api/./users/me",
+                "/learn/api/../../outside",
+                "/learn/api/%2e%2e/outside",
+                "/learn/api/%252e%252e/outside",
+                "/learn/api/..;param/outside",
+                r"/learn/api/\users/me",
+                "/learn/api/%5cusers/me",
+                "/learn/api/%2fusers/me",
+                "/learn/api%2Fpublic/v1/users/me",
+                "/learn/api/public/%zz",
+                "/learn/api/public/v1/users/me?limit=1",
+                "/learn/api/public/v1/users/me%3Flimit=1",
+                "/learn/api/public/v1/users/me#fragment",
+                "/learn/other/v1/users/me",
+            }
+            for path in sorted(invalid_paths):
+                text, err = await call(client, "api_get", path=path)
+                assert err, (path, text)
+            assert server.calls[start:] == []
+
+            text, err = await call(
+                client, "api_get", path="/learn/api/public/v1/users/%6de", params={"limit": 1, "expand": True},
+            )
+            assert not err and '"userName": "student1"' in text
+            assert server.calls[start:] == ["/learn/api/public/v1/users/me?limit=1&expand=true"]
+
+    anyio.run(run)

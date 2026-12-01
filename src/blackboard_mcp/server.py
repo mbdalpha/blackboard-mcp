@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Any
+from urllib.parse import unquote
 
 import httpx
 from mcp.server.mcpserver import Context, MCPServer
@@ -105,6 +106,25 @@ def _publish_download(staging: Path, saved: Path) -> None:
     except OSError:
         saved.unlink(missing_ok=True)
         raise
+
+
+def _validate_api_path(path: str) -> None:
+    if re.search(r"%(?![0-9a-f]{2})|%2f", path, re.IGNORECASE):
+        raise ToolError("Use valid percent escapes and literal path separators.")
+    decoded = unquote(path)
+    for candidate in (path, decoded):
+        if "?" in candidate:
+            raise ToolError("Put query parameters in params, not in path.")
+        if (
+            any(token in candidate for token in ("//", "\\", "#"))
+            or any(ord(char) < 32 or ord(char) == 127 for char in candidate)
+            or any(segment.partition(";")[0] in (".", "..") for segment in candidate.split("/"))
+        ):
+            raise ToolError("Use a Blackboard API path without ambiguous separators, fragments or dot segments.")
+    if unquote(decoded) != decoded:
+        raise ToolError("Percent-encode the path only once.")
+    if not path.startswith("/learn/api/") or not decoded.startswith("/learn/api/"):
+        raise ToolError("path must start with /learn/api/")
 
 
 def build_server(site: Site, *, transport: httpx.AsyncBaseTransport | None = None) -> MCPServer:
@@ -713,8 +733,7 @@ def build_server(site: Site, *, transport: httpx.AsyncBaseTransport | None = Non
     ) -> str:
         """Raw GET against the Blackboard Learn REST API with the user's session, for anything the other tools
         don't cover. Read-only. API reference: https://developer.anthology.com/portal/displayApi"""
-        if not path.startswith("/learn/api/"):
-            raise ToolError("path must start with /learn/api/")
+        _validate_api_path(path)
         clean = {k: (str(v).lower() if isinstance(v, bool) else v) for k, v in (params or {}).items()}
         data = await client.get_json(path, clean or None)
         return _clip(json.dumps(data, indent=1, ensure_ascii=False), max_chars)
