@@ -145,7 +145,8 @@ def test_all_tools(fake, tmp_path):
     saved_cookies = json.loads(session_file.read_text())["cookies"]
     routers = [c["value"] for c in saved_cookies if c["name"] == "BbRouter"]
     assert routers == ["tok-2"], f"rotated BbRouter cookie should replace the old one, got {routers}"
-    assert oct(session_file.stat().st_mode & 0o777) == "0o600"
+    if os.name == "posix":
+        assert session_file.stat().st_mode & 0o777 == 0o600
     for key, text in out.items():
         print(f"\n===== {key} =====\n{text}")
 
