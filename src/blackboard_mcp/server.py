@@ -1,14 +1,18 @@
 """The MCP tools."""
 
 import asyncio
+import errno
 import functools
 import json
 import logging
 import os
 import re
+import tempfile
 import time
 from collections import OrderedDict
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Annotated, Any
 
 import httpx
@@ -42,6 +46,22 @@ CourseRef = Annotated[
 ]
 
 
+FileCourse = Annotated[str | None, Field(description="Course id/code/name. Needed unless url is given.")]
+FileContent = Annotated[str | None, Field(description="The item the file is attached to.")]
+FileAttachment = Annotated[str | None, Field(description="Which attachment, if the item has several.")]
+FileUrl = Annotated[str | None, Field(description="A Blackboard file URL from an item's body (…/bbcswebdav/…).")]
+
+
+@dataclass(frozen=True)
+class FileSource:
+    url: str
+    name: str
+    key: str
+    version: str | None = None
+    location: str = ""
+    folder: str = "files"
+
+
 def _guard(fn):  # noqa: ANN001, ANN202
     """Turn unexpected exceptions into messages the agent can read instead of a bare failure."""
 
@@ -67,6 +87,26 @@ def _safe_name(name: str) -> str:
     return name[:150] or "file"
 
 
+def _publish_download(staging: Path, saved: Path) -> None:
+    try:
+        os.link(staging, saved)
+    except OSError as exc:
+        unsupported = exc.errno in (errno.EPERM, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP)
+        invalid_function = getattr(exc, "winerror", None) == 1  # ERROR_INVALID_FUNCTION
+        if not (unsupported or invalid_function):
+            raise
+    else:
+        return
+
+    # Reserve the name exclusively before replacing it on filesystems without hard links.
+    saved.touch(mode=0o600, exist_ok=False)
+    try:
+        staging.replace(saved)
+    except OSError:
+        saved.unlink(missing_ok=True)
+        raise
+
+
 def build_server(site: Site, *, transport: httpx.AsyncBaseTransport | None = None) -> MCPServer:
     client = BlackboardClient(site, transport=transport)
     bb = Blackboard(client)
@@ -90,6 +130,7 @@ def build_server(site: Site, *, transport: httpx.AsyncBaseTransport | None = Non
             "of the course name. Use search to find things by keyword across courses; pass include_files=true to "
             "also search inside PDFs, Word and PowerPoint files (the first run downloads them and takes a while). "
             "Browse with course_outline, open items with read_content, and read attachments with read_file. "
+            "Use save_file to save an original file locally. "
             "upcoming lists due dates and calendar events; announcements and grades do what they say. "
             "If a tool reports that the user isn't signed in, call login."
         ),
@@ -333,78 +374,76 @@ def build_server(site: Site, *, transport: httpx.AsyncBaseTransport | None = Non
                 lines.append(f"- [{item_type(k)}] {k.get('title') or 'untitled'} (id={k['id']})")
         return _clip("\n".join(lines), max_chars)
 
-    @tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=True))
+    def file_from_url(url: str) -> FileSource:
+        url = site.url(url) if url.startswith("/") else url
+        if not site.owns(url):
+            raise ToolError(f"{url} isn't on {site.hostname}. Fetch outside links with your normal web tools.")
+        name = url.split("?")[0].rsplit("/", 1)[-1] or "file"
+        return FileSource(url, name, f"url:{url}")
+
+    async def resolve_file(
+        course: str | None, content_id: str | None, attachment_id: str | None, url: str | None,
+    ) -> FileSource:
+        if url:
+            return file_from_url(url)
+        if not (course and content_id):
+            raise ToolError("Pass course and content_id (plus attachment_id if there are several files), or url.")
+        course_obj = await bb.course(course)
+        it = await bb.item(course_obj.id, content_id)
+        atts: list[dict[str, Any]] = []
+        if (it.get("contentHandler") or {}).get("id") in HAS_ATTACHMENTS:
+            atts = await bb.attachments(course_obj.id, content_id)
+        if attachment_id is None:
+            if len(atts) == 1:
+                attachment_id = atts[0]["id"]
+            elif len(atts) > 1:
+                listing = "\n".join(f"- {a.get('fileName')}: attachment_id={a['id']}" for a in atts)
+                raise ToolError(f"'{it.get('title')}' has {len(atts)} files. Pick one:\n{listing}")
+            else:
+                files = [u for _, u in extract_links(it.get("body"), site.base_url) if is_blackboard_file_url(u, site.hostname)]
+                if len(files) == 1:
+                    return file_from_url(files[0])
+                hint = "\n".join(f"- {u}" for u in files)
+                raise ToolError(
+                    f"'{it.get('title')}' has no attached file."
+                    + (f" Files linked in its body (pass one as url):\n{hint}" if files else " Try read_content.")
+                )
+        name = next((a.get("fileName") for a in atts if a["id"] == attachment_id), None) or "file"
+        return FileSource(
+            url=bb.attachment_url(course_obj.id, content_id, attachment_id),
+            name=name,
+            key=f"att:{course_obj.id}:{content_id}:{attachment_id}",
+            version=it.get("modified") or "",
+            location=f"{course_obj.label} > {it.get('title')}",
+            folder=course_obj.code,
+        )
+
+    @tool()
     @_guard
     async def read_file(
-        course: Annotated[str | None, Field(description="Course id/code/name. Needed unless url is given.")] = None,
-        content_id: Annotated[str | None, Field(description="The item the file is attached to.")] = None,
-        attachment_id: Annotated[str | None, Field(description="Which attachment, if the item has several.")] = None,
-        url: Annotated[str | None, Field(description="A Blackboard file URL from an item's body (…/bbcswebdav/…).")] = None,
+        course: FileCourse = None,
+        content_id: FileContent = None,
+        attachment_id: FileAttachment = None,
+        url: FileUrl = None,
         offset: Annotated[int, Field(ge=0, description="Character offset to start from, for long files.")] = 0,
         max_chars: Annotated[int, Field(ge=1000, le=200000)] = 25000,
-        save_to_disk: Annotated[bool, Field(description="Also save the original file locally and return its path.")] = False,
     ) -> str:
         """Read a course file as text: PDF (page by page), Word, PowerPoint (slide by slide, with notes), Excel,
-        HTML, and plain text or code. Long files come back in chunks; follow the offset hint for more.
-        save_to_disk keeps a copy of the original file (useful for images, zips or anything not text)."""
-        location = ""
-        course_obj: Course | None = None
-        if url:
-            url = site.url(url) if url.startswith("/") else url
-            if not site.owns(url):
-                raise ToolError(f"{url} isn't on {site.hostname}. Fetch outside links with your normal web tools.")
-            key, version, fallback = f"url:{url}", None, url.split("?")[0].rsplit("/", 1)[-1] or "file"
-            dl_url = url
-        else:
-            if not (course and content_id):
-                raise ToolError("Pass course and content_id (plus attachment_id if there are several files), or url.")
-            course_obj = await bb.course(course)
-            it = await bb.item(course_obj.id, content_id)
-            location = f"{course_obj.label} > {it.get('title')}"
-            atts: list[dict[str, Any]] = []
-            if (it.get("contentHandler") or {}).get("id") in HAS_ATTACHMENTS:
-                atts = await bb.attachments(course_obj.id, content_id)
-            if attachment_id is None:
-                if len(atts) == 1:
-                    attachment_id = atts[0]["id"]
-                elif len(atts) > 1:
-                    listing = "\n".join(f"- {a.get('fileName')}: attachment_id={a['id']}" for a in atts)
-                    raise ToolError(f"'{it.get('title')}' has {len(atts)} files. Pick one:\n{listing}")
-                else:
-                    files = [u for _, u in extract_links(it.get("body"), site.base_url) if is_blackboard_file_url(u, site.hostname)]
-                    if len(files) == 1:
-                        return await read_file(url=files[0], offset=offset, max_chars=max_chars, save_to_disk=save_to_disk)
-                    hint = "\n".join(f"- {u}" for u in files)
-                    raise ToolError(
-                        f"'{it.get('title')}' has no attached file."
-                        + (f" Files linked in its body (pass one as url):\n{hint}" if files else " Try read_content.")
-                    )
-            fallback = next((a.get("fileName") for a in atts if a["id"] == attachment_id), None) or "file"
-            key, version = f"att:{course_obj.id}:{content_id}:{attachment_id}", it.get("modified") or ""
-            dl_url = bb.attachment_url(course_obj.id, content_id, attachment_id)
-
+        HTML, and plain text or code. Long files come back in chunks; follow the offset hint for more."""
+        source = await resolve_file(course, content_id, attachment_id, url)
+        key, version, name = source.key, source.version, source.name
         idx = indexer().index
         text = text_cache.get(key)
         if text is None:
             text = idx.file_text(key, version, max_age=None if version is not None else 6 * 3600)
-        saved = None
-        name = fallback
-        if text is None or text == "" or save_to_disk:
-            dl = await client.download(dl_url, max_bytes=max_file_bytes() * (4 if save_to_disk else 1), fallback_name=fallback)
-            name = dl.filename or fallback
-            if save_to_disk:
-                folder = site.downloads_dir / _safe_name(course_obj.code if course_obj else "files")
-                folder.mkdir(parents=True, exist_ok=True)
-                saved = folder / _safe_name(name)
-                saved.write_bytes(dl.data)
-            if text is None or text == "":
-                try:
-                    text = await asyncio.to_thread(extract_text, dl.data, name, dl.content_type, site.base_url)
-                except UnsupportedFile as exc:
-                    if saved:
-                        return f"Saved {name} to {saved}\n{exc}"
-                    raise ToolError(f"{exc} Call read_file again with save_to_disk=true to get the original file.") from exc
-                idx.put_file_text(key, version, text)
+        if not text:
+            dl = await client.download(source.url, max_bytes=max_file_bytes(), fallback_name=name)
+            name = dl.filename or name
+            try:
+                text = await asyncio.to_thread(extract_text, dl.data, name, dl.content_type, site.base_url)
+            except UnsupportedFile as exc:
+                raise ToolError(f"{exc} Use save_file with the same file arguments to get the original.") from exc
+            idx.put_file_text(key, version, text)
         text_cache[key] = text
         text_cache.move_to_end(key)
         while len(text_cache) > 12:
@@ -413,9 +452,7 @@ def build_server(site: Site, *, transport: httpx.AsyncBaseTransport | None = Non
         total = len(text)
         chunk = text[offset : offset + max_chars]
         end = offset + len(chunk)
-        head = [f"File: {name}" + (f" ({location})" if location else "")]
-        if saved:
-            head.append(f"Saved to: {saved}")
+        head = [f"File: {name}" + (f" ({source.location})" if source.location else "")]
         if total == 0:
             head.append("(the file contains no extractable text)")
         elif offset >= total:
@@ -424,6 +461,32 @@ def build_server(site: Site, *, transport: httpx.AsyncBaseTransport | None = Non
             more = f" Call read_file again with offset={end} for more." if end < total else ""
             head.append(f"Characters {offset}-{end} of {total}.{more}")
         return "\n".join(head) + "\n\n" + chunk
+
+    @tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=True))
+    @_guard
+    async def save_file(
+        course: FileCourse = None,
+        content_id: FileContent = None,
+        attachment_id: FileAttachment = None,
+        url: FileUrl = None,
+    ) -> str:
+        """Save the original course file locally and return the path."""
+        source = await resolve_file(course, content_id, attachment_id, url)
+        dl = await client.download(source.url, max_bytes=max_file_bytes() * 4, fallback_name=source.name)
+        folder = site.downloads_dir / _safe_name(source.folder)
+        folder.mkdir(parents=True, exist_ok=True)
+        saved = folder / _safe_name(dl.filename or source.name)
+        file = tempfile.NamedTemporaryFile(dir=folder, delete=False)
+        staging = Path(file.name)
+        try:
+            with file:
+                file.write(dl.data)
+            _publish_download(staging, saved)
+        except FileExistsError:
+            raise ToolError(f"A file already exists at {saved}.") from None
+        finally:
+            staging.unlink(missing_ok=True)
+        return f"Saved to: {saved}"
 
     # ----- search ------------------------------------------------------------------
 

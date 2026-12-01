@@ -13,7 +13,8 @@ It signs in as you, through the same university login you use in the browser, an
 | `list_courses` | Your courses with ids, current ones first |
 | `course_outline` | The content tree of a course: folders, modules, files, links, assignments |
 | `read_content` | One item's text, due date, attached files and the links in its body |
-| `read_file` | Text of a PDF (page by page), Word, PowerPoint (slide by slide, with speaker notes), Excel, HTML or code file. Can also save the original to disk |
+| `read_file` | Text of a PDF (page by page), Word, PowerPoint (slide by slide, with speaker notes), Excel, HTML or code file |
+| `save_file` | Saves the original course file locally and returns its path. Keeps existing files |
 | `search` | Keyword search across course content and announcements. With `include_files=true` it also searches inside the files |
 | `sync_index` | Rebuilds the search index now, file text included |
 | `announcements` | Recent announcements across your courses |
@@ -119,7 +120,7 @@ All optional, set as environment variables in your MCP config.
 | --- | --- | --- |
 | `BLACKBOARD_DOMAIN` | | The site, if you don't pass `--domain` |
 | `BLACKBOARD_MCP_HOME` | `~/.blackboard-mcp` | Where sessions, the index and downloads live |
-| `BLACKBOARD_DOWNLOAD_DIR` | `<home>/<site>/downloads` | Where `read_file(save_to_disk=true)` puts files |
+| `BLACKBOARD_DOWNLOAD_DIR` | `<home>/<site>/downloads` | Where `save_file` puts files |
 | `BLACKBOARD_MAX_FILE_MB` | `50` | Files bigger than this aren't read (saving allows 4x) |
 | `BLACKBOARD_INDEX_MAX_AGE_HOURS` | `12` | When `search` refreshes the index |
 | `BLACKBOARD_AUTO_INDEX_COURSES` | `15` | How many current courses `search` covers when no course is given |
@@ -142,7 +143,7 @@ Blackboard's REST API accepts the same session cookies the Ultra web app uses. A
 
 - Hidden or not-yet-released content, other students' data and instructor-only pages are out of reach, same as in the browser.
 - Panopto, Turnitin, Gradescope and other tools embedded via LTI show up as links. Their content lives on other sites.
-- Scanned PDFs without a text layer come back nearly empty. Pre-2007 `.doc` and `.ppt` files can't be read as text, but `save_to_disk=true` still fetches them.
+- Scanned PDFs without a text layer come back nearly empty. Pre-2007 `.doc` and `.ppt` files can't be read as text, but `save_file` still downloads the originals.
 
 ## Development
 
