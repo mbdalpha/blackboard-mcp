@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import shutil
 import sys
 from typing import Any
 from urllib.parse import urlsplit
@@ -28,8 +29,17 @@ class LoginError(Exception):
 def _browser_options() -> list[tuple[str, dict[str, Any]]]:
     """Browsers to try, in order. Prefer one the user already has, so nothing big gets downloaded."""
     options: list[tuple[str, dict[str, Any]]] = []
-    if path := os.environ.get("BLACKBOARD_BROWSER_PATH"):
-        options.append((path, {"executable_path": path}))  # e.g. Brave or a distro Chromium
+    executables = (
+        "google-chrome-stable", "google-chrome", "chromium", "chromium-browser",
+        "brave", "brave-browser", "microsoft-edge",
+    )
+    paths = [os.environ.get("BLACKBOARD_BROWSER_PATH"), *(shutil.which(name) for name in executables)]
+    seen = set()
+    for path in filter(None, paths):
+        resolved = os.path.normcase(os.path.realpath(path))
+        if resolved not in seen:
+            seen.add(resolved)
+            options.append((path, {"executable_path": path}))
     channels = [os.environ.get("BLACKBOARD_BROWSER_CHANNEL"), "chrome", "msedge"]
     for channel in dict.fromkeys(c for c in channels if c):
         options.append((channel, {"channel": channel}))
