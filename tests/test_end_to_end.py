@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import sys
@@ -12,7 +13,9 @@ import pytest
 from mcp.client import Client
 from mcp.client.stdio import StdioServerParameters
 
-from fake_blackboard import start
+from blackboard_mcp.config import parse_site
+from blackboard_mcp.server import build_server
+from fake_blackboard import FILES, start
 
 
 @pytest.fixture(scope="module")
@@ -93,10 +96,13 @@ def test_all_tools(fake, tmp_path):
             text = await ok("docx_via_item", "read_file", course="_1_1", content_id="_102_1")
             assert "quokka" in text and "# Lab handout" in text
 
-            text = await ok("pptx", "read_file", course="_1_1", content_id="_105_1", save_to_disk=True)
+            text = await ok("pptx", "read_file", course="_1_1", content_id="_105_1")
             assert "--- slide 2 ---" in text and "Speaker notes" in text
-            saved = Path(text.split("Saved to: ", 1)[1].splitlines()[0])
-            assert saved.read_bytes().startswith(b"PK")
+            text = await ok("pptx_save", "save_file", course="_1_1", content_id="_105_1")
+            saved = Path(text.removeprefix("Saved to: "))
+            assert saved.read_bytes() == FILES["xid-300_1"][2]
+            text = await ok("docx_save", "save_file", course="_1_1", content_id="_102_1")
+            assert Path(text.removeprefix("Saved to: ")).read_bytes() == FILES["xid-200_1"][2]
 
             text, err = await call(client, "read_file", url="https://evil.example.com/x.pdf")
             assert err and "isn't on 127.0.0.1" in text
@@ -154,5 +160,129 @@ def test_expired_session_tells_agent_to_login(fake, tmp_path):
             assert err and "Call the `login` tool" in text
             text, err = await call(client, "status")
             assert not err and "Session expired" in text
+
+    anyio.run(run)
+
+
+def test_read_and_save_file_have_separate_permissions_and_limits(fake, tmp_path):
+    base, _ = fake
+    write_session(tmp_path, base, "tok-1")
+    connection = params(tmp_path, base)
+    downloads = tmp_path / "custom-downloads"
+    connection.env.update(BLACKBOARD_DOWNLOAD_DIR=str(downloads), BLACKBOARD_MAX_FILE_MB="0.00001")
+
+    async def run() -> None:
+        async with Client(connection) as client:
+            tools = {t.name: t for t in (await client.list_tools()).tools}
+            assert tools["read_file"].annotations.read_only_hint is True
+            assert set(tools["read_file"].input_schema["properties"]) == {
+                "course", "content_id", "attachment_id", "url", "offset", "max_chars",
+            }
+            assert tools["save_file"].annotations.read_only_hint is False
+            assert tools["save_file"].annotations.destructive_hint is False
+
+            url = f"{base}/bbcswebdav/xid-400_1"
+            text, err = await call(client, "read_file", url=url)
+            assert err and "MB limit" in text
+            text, err = await call(client, "save_file", url=f"{base}/bbcswebdav/xid-100_1")
+            assert err and "MB limit" in text
+            assert not downloads.exists()
+
+            text, err = await call(client, "save_file", url=url)
+            assert not err
+            saved = downloads / "files" / "Legacy.doc"
+            assert text == f"Saved to: {saved}"
+            assert saved.read_bytes() == FILES["xid-400_1"][2]
+            saved.write_bytes(b"keep this")
+            text, err = await call(client, "save_file", url=url)
+            assert err and "already exists" in text
+            assert saved.read_bytes() == b"keep this"
+            assert list(saved.parent.iterdir()) == [saved]
+
+    anyio.run(run)
+
+    connection.env["BLACKBOARD_MAX_FILE_MB"] = "1"
+
+    async def read_legacy_file() -> None:
+        async with Client(connection) as client:
+            text, err = await call(client, "read_file", url=f"{base}/bbcswebdav/xid-400_1")
+            assert err and "old Office format" in text and "Use save_file" in text
+
+    anyio.run(read_legacy_file)
+
+
+@pytest.mark.parametrize(
+    ("link_errno", "winerror"),
+    [(errno.EOPNOTSUPP, None), (errno.EINVAL, 1)],
+    ids=["unsupported-operation", "windows-invalid-function"],
+)
+def test_save_file_when_hard_links_are_unavailable(fake, tmp_path, monkeypatch, link_errno, winerror):
+    base, _ = fake
+    write_session(tmp_path, base, "tok-1")
+    monkeypatch.setenv("BLACKBOARD_MCP_HOME", str(tmp_path))
+    downloads = tmp_path / "custom-downloads"
+    monkeypatch.setenv("BLACKBOARD_DOWNLOAD_DIR", str(downloads))
+    site = parse_site(base)
+
+    def unsupported(*args):
+        error = OSError(link_errno, "Hard links are unavailable")
+        if winerror is not None:
+            error.winerror = winerror
+        raise error
+
+    monkeypatch.setattr("blackboard_mcp.server.os.link", unsupported)
+
+    async def run() -> None:
+        async with Client(build_server(site)) as client:
+            url = f"{base}/bbcswebdav/xid-400_1"
+            saved = downloads / "files" / "Legacy.doc"
+            text, err = await call(client, "save_file", url=url)
+            assert not err and text == f"Saved to: {saved}"
+            assert saved.read_bytes() == FILES["xid-400_1"][2]
+            saved.write_bytes(b"keep this")
+            text, err = await call(client, "save_file", url=url)
+            assert err and "already exists" in text
+            assert saved.read_bytes() == b"keep this"
+            assert list(saved.parent.iterdir()) == [saved]
+
+    anyio.run(run)
+
+
+def test_api_get_validates_paths_before_sending_requests(fake, tmp_path):
+    base, server = fake
+    write_session(tmp_path, base, "tok-1")
+
+    async def run() -> None:
+        async with Client(params(tmp_path, base)) as client:
+            start = len(server.calls)
+            invalid_paths = {
+                f"{base}/learn/api/public/v1/users/me",
+                "//example.test/learn/api/public/v1/users/me",
+                "/learn/api//users/me",
+                "/learn/api/./users/me",
+                "/learn/api/../../outside",
+                "/learn/api/%2e%2e/outside",
+                "/learn/api/%252e%252e/outside",
+                "/learn/api/..;param/outside",
+                r"/learn/api/\users/me",
+                "/learn/api/%5cusers/me",
+                "/learn/api/%2fusers/me",
+                "/learn/api%2Fpublic/v1/users/me",
+                "/learn/api/public/%zz",
+                "/learn/api/public/v1/users/me?limit=1",
+                "/learn/api/public/v1/users/me%3Flimit=1",
+                "/learn/api/public/v1/users/me#fragment",
+                "/learn/other/v1/users/me",
+            }
+            for path in sorted(invalid_paths):
+                text, err = await call(client, "api_get", path=path)
+                assert err, (path, text)
+            assert server.calls[start:] == []
+
+            text, err = await call(
+                client, "api_get", path="/learn/api/public/v1/users/%6de", params={"limit": 1, "expand": True},
+            )
+            assert not err and '"userName": "student1"' in text
+            assert server.calls[start:] == ["/learn/api/public/v1/users/me?limit=1&expand=true"]
 
     anyio.run(run)

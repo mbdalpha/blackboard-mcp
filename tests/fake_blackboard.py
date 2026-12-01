@@ -74,6 +74,7 @@ def make_pptx(slides: list[str]) -> bytes:
 
 
 FILES = {
+    "xid-400_1": ("Legacy.doc", "application/msword", b"legacy Office file"),
     "xid-100_1": ("Lecture 5 - Linear Algebra.pdf", "application/pdf",
                   make_pdf(["Week five covers matrices and determinants in detail.",
                             "Eigenvalues are the scalars lambda where A v equals lambda v."])),

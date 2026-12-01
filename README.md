@@ -13,7 +13,8 @@ It signs in as you, through the same university login you use in the browser, an
 | `list_courses` | Your courses with ids, current ones first |
 | `course_outline` | The content tree of a course: folders, modules, files, links, assignments |
 | `read_content` | One item's text, due date, attached files and the links in its body |
-| `read_file` | Text of a PDF (page by page), Word, PowerPoint (slide by slide, with speaker notes), Excel, HTML or code file. Can also save the original to disk |
+| `read_file` | Text of a PDF (page by page), Word, PowerPoint (slide by slide, with speaker notes), Excel, HTML or code file |
+| `save_file` | Saves the original course file locally and returns its path. Keeps existing files |
 | `search` | Keyword search across course content and announcements. With `include_files=true` it also searches inside the files |
 | `sync_index` | Rebuilds the search index now, file text included |
 | `announcements` | Recent announcements across your courses |
@@ -35,7 +36,7 @@ uv run --directory /path/to/blackboard-mcp blackboard-mcp login --domain tcd.bla
 
 A browser window opens at your Blackboard site. Sign in as usual and it closes by itself. If you tick "stay signed in" at your university's login page, the server can renew an expired Blackboard session later without asking you again.
 
-The login uses Chrome or Edge if you have one. Otherwise it downloads Playwright's Chromium once, which is a few hundred MB.
+Login tries `BLACKBOARD_BROWSER_PATH` first, then looks for Chrome, Chromium, Brave and Edge on `PATH`. It then tries Playwright's browser channels and downloads Playwright's Chromium as a last resort. On NixOS, use a browser installed by Nix, such as `google-chrome-stable`. If detection fails, set `BLACKBOARD_BROWSER_PATH` to the full executable path.
 
 You can skip this step. If an agent hits a tool while you're signed out, it gets told to call `login`, which opens the same window.
 
@@ -119,13 +120,13 @@ All optional, set as environment variables in your MCP config.
 | --- | --- | --- |
 | `BLACKBOARD_DOMAIN` | | The site, if you don't pass `--domain` |
 | `BLACKBOARD_MCP_HOME` | `~/.blackboard-mcp` | Where sessions, the index and downloads live |
-| `BLACKBOARD_DOWNLOAD_DIR` | `<home>/<site>/downloads` | Where `read_file(save_to_disk=true)` puts files |
+| `BLACKBOARD_DOWNLOAD_DIR` | `<home>/<site>/downloads` | Where `save_file` puts files |
 | `BLACKBOARD_MAX_FILE_MB` | `50` | Files bigger than this aren't read (saving allows 4x) |
 | `BLACKBOARD_INDEX_MAX_AGE_HOURS` | `12` | When `search` refreshes the index |
 | `BLACKBOARD_AUTO_INDEX_COURSES` | `15` | How many current courses `search` covers when no course is given |
 | `BLACKBOARD_CONCURRENCY` | `6` | Parallel requests to Blackboard |
 | `BLACKBOARD_BROWSER_PATH` | | A specific browser for sign-in, such as Brave or a distro Chromium |
-| `BLACKBOARD_BROWSER_CHANNEL` | | A Playwright channel to try first, such as `chrome-beta` |
+| `BLACKBOARD_BROWSER_CHANNEL` | | A Playwright channel to try after installed executables, such as `chrome-beta` |
 | `BLACKBOARD_SILENT_REFRESH` | `1` | Set to `0` to never renew sessions in a hidden browser |
 
 ## How it works, and what to keep in mind
@@ -142,7 +143,7 @@ Blackboard's REST API accepts the same session cookies the Ultra web app uses. A
 
 - Hidden or not-yet-released content, other students' data and instructor-only pages are out of reach, same as in the browser.
 - Panopto, Turnitin, Gradescope and other tools embedded via LTI show up as links. Their content lives on other sites.
-- Scanned PDFs without a text layer come back nearly empty. Pre-2007 `.doc` and `.ppt` files can't be read as text, but `save_to_disk=true` still fetches them.
+- Scanned PDFs without a text layer come back nearly empty. Pre-2007 `.doc` and `.ppt` files can't be read as text, but `save_file` still downloads the originals.
 
 ## Development
 

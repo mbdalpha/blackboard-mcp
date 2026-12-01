@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import shutil
 import sys
 from typing import Any
 from urllib.parse import urlsplit
@@ -28,8 +29,17 @@ class LoginError(Exception):
 def _browser_options() -> list[tuple[str, dict[str, Any]]]:
     """Browsers to try, in order. Prefer one the user already has, so nothing big gets downloaded."""
     options: list[tuple[str, dict[str, Any]]] = []
-    if path := os.environ.get("BLACKBOARD_BROWSER_PATH"):
-        options.append((path, {"executable_path": path}))  # e.g. Brave or a distro Chromium
+    executables = (
+        "google-chrome-stable", "google-chrome", "chromium", "chromium-browser",
+        "brave", "brave-browser", "microsoft-edge",
+    )
+    paths = [os.environ.get("BLACKBOARD_BROWSER_PATH"), *(shutil.which(name) for name in executables)]
+    seen = set()
+    for path in filter(None, paths):
+        resolved = os.path.normcase(os.path.realpath(path))
+        if resolved not in seen:
+            seen.add(resolved)
+            options.append((path, {"executable_path": path}))
     channels = [os.environ.get("BLACKBOARD_BROWSER_CHANNEL"), "chrome", "msedge"]
     for channel in dict.fromkeys(c for c in channels if c):
         options.append((channel, {"channel": channel}))
@@ -57,21 +67,29 @@ async def _install_chromium() -> None:
 async def _launch(p: Any, site: Site, *, headless: bool, allow_install: bool) -> Any:
     site.profile_dir.mkdir(parents=True, exist_ok=True)
     errors = []
-    for label, choice in _browser_options():
-        kwargs: dict[str, Any] = {"headless": headless, "args": ["--no-first-run", "--no-default-browser-check"], **choice}
-        if not headless:
-            kwargs["no_viewport"] = True
-        try:
-            return await p.chromium.launch_persistent_context(str(site.profile_dir), **kwargs)
-        except Exception as exc:  # noqa: BLE001 - Playwright raises plain Error for "not installed"
-            errors.append(f"{label}: {str(exc).splitlines()[0] if str(exc) else type(exc).__name__}")
-    if not allow_install:
-        raise LoginError("No usable browser: " + "; ".join(errors))
-    await _install_chromium()
-    kwargs = {"headless": headless, "args": ["--no-first-run"]}
+    kwargs: dict[str, Any] = {"headless": headless, "args": ["--no-first-run", "--no-default-browser-check"]}
     if not headless:
         kwargs["no_viewport"] = True
-    return await p.chromium.launch_persistent_context(str(site.profile_dir), **kwargs)
+
+    async def launch(label: str, choice: dict[str, Any]) -> Any:
+        try:
+            return await p.chromium.launch_persistent_context(str(site.profile_dir), **kwargs, **choice)
+        except Exception as exc:  # noqa: BLE001 - Playwright raises plain Error for "not installed"
+            errors.append(f"{label}: {str(exc).strip() or type(exc).__name__}")
+            return None
+
+    for label, choice in _browser_options():
+        if (ctx := await launch(label, choice)) is not None:
+            return ctx
+    if allow_install:
+        try:
+            await _install_chromium()
+        except (LoginError, OSError) as exc:
+            errors.append(f"Chromium install: {exc}")
+        else:
+            if (ctx := await launch("Playwright's Chromium after install", {})) is not None:
+                return ctx
+    raise LoginError("No usable browser:\n" + "\n".join(errors))
 
 
 async def _signed_in_user(ctx: Any, site: Site) -> dict[str, Any] | None:
@@ -138,13 +156,15 @@ async def interactive_login(site: Site, *, timeout: float = 600) -> LoginResult:
     async with async_playwright() as p:
         try:
             ctx = await _launch(p, site, headless=False, allow_install=True)
-        except LoginError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            raise LoginError(
-                f"Couldn't open a browser window ({str(exc).splitlines()[0]}). On a machine without a display, "
-                f"sign in elsewhere and run: blackboard-mcp login --domain {site.host} --cookie '<Cookie header>'"
-            ) from exc
+        except (LoginError, OSError) as exc:
+            if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+                hint = (
+                    "No display detected. Sign in on a machine with a desktop, then run "
+                    f"blackboard-mcp login --domain {site.host} --cookie and paste the cookie at the hidden prompt."
+                )
+            else:
+                hint = "Set BLACKBOARD_BROWSER_PATH to the full path of a working browser executable."
+            raise LoginError(f"Couldn't open a browser window. {exc}\n{hint}") from exc
         try:
             tracker = _SsoTracker(site)
             ctx.on("request", tracker.on_request)
@@ -208,5 +228,5 @@ async def silent_refresh(site: Site, sso_entry: str | None, *, timeout: float = 
             finally:
                 await ctx.close()
     except Exception as exc:  # noqa: BLE001
-        log.info("Silent refresh failed: %s", str(exc).splitlines()[0] if str(exc) else type(exc).__name__)
+        log.info("Silent refresh failed: %s", str(exc).strip() or type(exc).__name__)
         return None
