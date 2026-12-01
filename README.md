@@ -35,7 +35,7 @@ uv run --directory /path/to/blackboard-mcp blackboard-mcp login --domain tcd.bla
 
 A browser window opens at your Blackboard site. Sign in as usual and it closes by itself. If you tick "stay signed in" at your university's login page, the server can renew an expired Blackboard session later without asking you again.
 
-Login tries `BLACKBOARD_BROWSER_PATH` first, then looks for Chrome, Chromium, Brave and Edge on `PATH`. It then tries Playwright's browser channels and downloads Playwright's Chromium as a last resort. On NixOS, use a browser installed by Nix, such as `google-chrome-stable`.
+Login tries `BLACKBOARD_BROWSER_PATH` first, then looks for Chrome, Chromium, Brave and Edge on `PATH`. It then tries Playwright's browser channels and downloads Playwright's Chromium as a last resort. On NixOS, use a browser installed by Nix, such as `google-chrome-stable`. If detection fails, set `BLACKBOARD_BROWSER_PATH` to the full executable path.
 
 You can skip this step. If an agent hits a tool while you're signed out, it gets told to call `login`, which opens the same window.
 
