@@ -1,3 +1,4 @@
+import os
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
@@ -11,7 +12,8 @@ def test_browser_options_prefer_path_and_skip_aliases(tmp_path, monkeypatch):
     override = tmp_path / "custom-chrome"
     override.touch()
     alias = tmp_path / "google-chrome"
-    alias.symlink_to(override)
+    realpath = os.path.realpath
+    monkeypatch.setattr("os.path.realpath", lambda path: realpath(override if path == str(alias) else path))
     names = (
         "google-chrome-stable", "google-chrome", "chromium", "chromium-browser",
         "brave", "brave-browser", "microsoft-edge",

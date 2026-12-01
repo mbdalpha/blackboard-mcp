@@ -8,3 +8,10 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Local Blackboard data and credentials
+.blackboard-mcp/
+session.json
+browser-profile/
+.env
+.env.*

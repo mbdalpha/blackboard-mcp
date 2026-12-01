@@ -133,8 +133,8 @@ All optional, set as environment variables in your MCP config.
 
 Blackboard's REST API accepts the same session cookies the Ultra web app uses. A signed-in student can read through it without an API key or admin approval, and it only returns what your account can already see. The same approach is used by [BlackboardSync](https://github.com/sanjacob/BlackboardSync), which lists Trinity College Dublin among its working sites.
 
-- `~/.blackboard-mcp/<site>/session.json` holds your Blackboard cookies. Anyone with that file can act as you on Blackboard until the session ends, so it is written readable by you only. `logout` deletes it.
-- Cookies are only ever sent to the Blackboard site you configured. Files that Blackboard redirects to a CDN are fetched without them.
+- `~/.blackboard-mcp/<site>/session.json` holds your Blackboard cookies. Anyone with that file can act as you on Blackboard until the session ends, so the server creates it with owner-only permissions on POSIX. `logout` deletes it.
+- Session cookies stay on the configured Blackboard origin. HTTPS download redirects to a CDN use a separate HTTP client.
 - `<site>/browser-profile` is a separate browser profile used only for sign-in. It holds your university login cookie if you chose "stay signed in".
 - Every request is a GET. There is no code path that writes to Blackboard.
 - Your university's IT rules may say something about automated access. The server reads only what your account can see, but check if you're unsure.

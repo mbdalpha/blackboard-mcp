@@ -11,7 +11,10 @@ import json
 import logging
 import os
 import re
+import tempfile
 import time
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -91,12 +94,15 @@ class SessionStore:
             return {}
 
     def save(self, state: dict[str, Any]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as fh:
-            json.dump(state, fh, indent=1)
-        os.replace(tmp, self.path)
+        self.path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        fh = tempfile.NamedTemporaryFile(mode="w", dir=self.path.parent, delete=False)
+        tmp = Path(fh.name)
+        try:
+            with fh:
+                json.dump(state, fh, indent=1)
+            os.replace(tmp, self.path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def clear(self) -> None:
         self.path.unlink(missing_ok=True)
@@ -177,6 +183,7 @@ class BlackboardClient:
         self.site = site
         self.store = SessionStore(site)
         self.state: dict[str, Any] = self.store.load()
+        self._transport = transport
         self._client = httpx.AsyncClient(
             base_url=site.base_url,
             cookies=_jar(self.state.get("cookies", [])),
@@ -302,15 +309,22 @@ class BlackboardClient:
         ctype = r.headers.get("content-type", "")
         return "text/html" in ctype and bool(_LOGIN_URL_RE.search(str(r.url)))
 
+    def _same_origin(self, url: httpx.URL) -> bool:
+        origin = self._client.base_url
+        return (url.scheme, url.host, url.port) == (origin.scheme, origin.host, origin.port)
+
     async def get_json(self, path: str, params: dict[str, Any] | None = None) -> Any:
         if not self.has_session:
             raise AuthRequired(login_hint(self.site, self.login_open))
+        url = self._client.base_url.join(path)
+        if not self._same_origin(url):
+            raise BlackboardError("The API request must stay on the configured Blackboard origin.")
         recovered = False
         for attempt in range(4):
             generation = self._generation
             async with self._sem:
                 try:
-                    r = await self._client.get(path, params=params)
+                    r = await self._client.get(url, params=params)
                 except httpx.TimeoutException:
                     raise BlackboardError(f"Blackboard took too long to answer GET {path}. Try again.") from None
                 except httpx.HTTPError as exc:
@@ -363,11 +377,34 @@ class BlackboardClient:
             next_params = {}  # nextPage already carries the query string
         return results
 
+    @asynccontextmanager
+    async def _download_response(self, url: httpx.URL) -> AsyncIterator[httpx.Response]:
+        async with AsyncExitStack() as stack:
+            external = None
+            for _ in range(self._client.max_redirects + 1):
+                if self._same_origin(url):
+                    client = self._client
+                else:
+                    if url.scheme != "https":
+                        raise BlackboardError("Blackboard redirected a download to an insecure URL.")
+                    if external is None:
+                        external = await stack.enter_async_context(
+                            httpx.AsyncClient(timeout=self._client.timeout, transport=self._transport)
+                        )
+                    client = external
+                async with client.stream("GET", url) as response:
+                    if response.next_request is None:
+                        yield response
+                        return
+                    url = response.next_request.url
+        raise BlackboardError("Blackboard returned too many download redirects.")
+
     async def download(self, url: str, *, max_bytes: int, fallback_name: str = "file") -> Download:
         """Fetch a file. Cookies go only to the Blackboard host; redirects to a CDN get none."""
         if not self.has_session:
             raise AuthRequired(login_hint(self.site, self.login_open))
-        if not self.site.owns(url):
+        target = self._client.base_url.join(url)
+        if not self._same_origin(target):
             raise BlackboardError(
                 f"{url} is not on {self.site.hostname}. Only Blackboard files can be fetched here; "
                 "open other links with your normal web tools."
@@ -377,7 +414,7 @@ class BlackboardClient:
             generation = self._generation
             async with self._sem:
                 try:
-                    async with self._client.stream("GET", url, follow_redirects=True) as r:
+                    async with self._download_response(target) as r:
                         if self._looks_like_login(r):
                             auth_failed = True
                         else:
