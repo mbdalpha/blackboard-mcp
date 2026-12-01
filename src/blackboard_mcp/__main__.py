@@ -34,11 +34,8 @@ def main(argv: list[str] | None = None) -> int:
     p_login = sub.add_parser("login", parents=[common], help="Sign in and save the session.")
     p_login.add_argument(
         "--cookie",
-        nargs="?",
-        const="",
-        metavar="VALUE",
-        help="Skip the browser window and use cookies copied from a browser where you're signed in: the whole "
-        "Cookie request header, or just the BbRouter cookie's value. Leave VALUE out to paste it at a hidden prompt.",
+        action="store_true",
+        help="Skip the browser window and paste the Cookie header or BbRouter value at a hidden prompt.",
     )
     p_login.add_argument("--timeout", type=int, default=600, help="Seconds to wait for sign-in (default 600).")
     sub.add_parser("status", parents=[common], help="Show the saved session and who it belongs to.")
@@ -76,20 +73,19 @@ def main(argv: list[str] | None = None) -> int:
     return 2
 
 
-async def _login(site: Site, cookie: str | None, timeout: int) -> int:
+async def _login(site: Site, cookie: bool, timeout: int) -> int:
     from .api import Blackboard
     from .browser import LoginError, interactive_login
     from .session import BlackboardClient, LoginResult, cookies_from_header
 
     client = BlackboardClient(site)
     try:
-        if cookie is not None:
-            if not cookie:
-                import getpass
+        if cookie:
+            import getpass
 
-                cookie = getpass.getpass("Paste the Cookie header (or the BbRouter value), then press Enter: ")
+            header = getpass.getpass("Paste the Cookie header (or the BbRouter value), then press Enter: ")
             try:
-                result = LoginResult(cookies=cookies_from_header(cookie, site))
+                result = LoginResult(cookies=cookies_from_header(header, site))
             except ValueError as exc:
                 print(f"error: {exc}", file=sys.stderr)
                 return 2
