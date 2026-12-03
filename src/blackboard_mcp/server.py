@@ -689,7 +689,9 @@ def build_server(site: Site, *, transport: httpx.AsyncBaseTransport | None = Non
     @tool()
     @_guard
     async def grades(course: CourseRef) -> str:
-        """The user's own grades, feedback and due dates in one course, as Blackboard shows them to the student."""
+        """The user's own grades, feedback and due dates in one course, as Blackboard shows them to the student.
+        For items with a due date or awaiting grading, also checks the user's attempts and reports whether the
+        work was actually submitted, is only a saved draft, or has no submission."""
         c = await bb.course(course)
         problems = []
         try:
@@ -704,6 +706,18 @@ def build_server(site: Site, *, transport: httpx.AsyncBaseTransport | None = Non
             raise
         except BlackboardError as exc:
             mine, problems = {}, problems + [f"grades: {exc}"]
+        check = [col for col in columns
+                 if (col.get("grading") or {}).get("due") or mine.get(col["id"], {}).get("status") == "NeedsGrading"]  # fmt: skip
+
+        async def attempts(col_id: str) -> list[dict[str, Any]] | None:
+            try:
+                return await bb.my_attempts(c.id, col_id)
+            except AuthRequired:
+                raise
+            except BlackboardError:
+                return None
+
+        found = dict(zip([col["id"] for col in check], await asyncio.gather(*(attempts(col["id"]) for col in check))))
         out = [f"Grades in {c.label}:"]
         seen = set()
         for col in columns:
@@ -712,7 +726,8 @@ def build_server(site: Site, *, transport: httpx.AsyncBaseTransport | None = Non
             possible = (col.get("score") or {}).get("possible")
             due = (col.get("grading") or {}).get("due")
             out.append(f"- {col.get('displayName') or col.get('name')}: {_grade_text(g, possible)}"
-                       + (f" | due {local_time(due)}" if due else ""))  # fmt: skip
+                       + (f" | due {local_time(due)}" if due else "")
+                       + (f" | {_submission_text(found[col['id']], g)}" if found.get(col["id"]) is not None else ""))  # fmt: skip
             if g.get("feedback"):
                 out.append("    Feedback: " + " ".join(html_to_markdown(g["feedback"], site.base_url).split()))
         for cid, g in mine.items():
@@ -740,6 +755,31 @@ def build_server(site: Site, *, transport: httpx.AsyncBaseTransport | None = Non
 
     mcp.bb = bb  # type: ignore[attr-defined]  # handy for tests
     return mcp
+
+
+_SUBMITTED = {"NeedsGrading", "Completed", "NeedsMoreGrading", "InMoreProgress"}
+_DRAFT = {"InProgress", "Suspended"}
+
+
+def _submission_text(attempts: list[dict[str, Any]], g: dict[str, Any]) -> str:
+    """Say plainly whether the user submitted, based on attempt statuses rather than the grade column's flag."""
+
+    def when(a: dict[str, Any]) -> str:
+        return a.get("attemptDate") or a.get("created") or ""
+
+    done = sorted((a for a in attempts if a.get("status") in _SUBMITTED), key=when)
+    drafts = sorted((a for a in attempts if a.get("status") in _DRAFT), key=when)
+    if done:
+        last = done[-1]
+        text = "SUBMITTED" + (f" {local_time(when(last))}" if when(last) else "")
+        if drafts and when(drafts[-1]) > when(last):
+            text += ", plus a newer draft that is NOT submitted"
+        return text
+    if drafts:
+        return "DRAFT IN PROGRESS, NOT SUBMITTED" + (f" (started {local_time(when(drafts[-1]))})" if when(drafts[-1]) else "")
+    if g.get("status") == "NeedsGrading":
+        return "no attempt visible to you, though the column awaits grading (maybe a groupmate submitted)"
+    return "NOT SUBMITTED"
 
 
 def _grade_text(g: dict[str, Any], possible: float | None) -> str:

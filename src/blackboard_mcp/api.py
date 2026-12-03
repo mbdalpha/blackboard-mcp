@@ -290,6 +290,10 @@ class Blackboard:
         me = await self.me()
         return await self.c.paginate(f"{API}/v2/courses/{course_id}/gradebook/users/{me['id']}", {"limit": 200})
 
+    async def my_attempts(self, course_id: str, column_id: str) -> list[dict[str, Any]]:
+        """The user's own attempts (and their group's) on one gradebook column, as a student sees them."""
+        return await self.c.paginate(f"{API}/v2/courses/{course_id}/gradebook/columns/{column_id}/attempts", {"limit": 200})
+
 
 def build_index(items: list[dict[str, Any]]) -> tuple[dict[str, dict[str, Any]], dict[str | None, list[dict[str, Any]]]]:
     """Return (by_id, children_by_parent). Top-level items sit under the key None."""

@@ -131,6 +131,7 @@ def test_all_tools(fake, tmp_path):
 
             text = await ok("grades", "grades", course="software")
             assert "Lab 1: 18/20" in text and "Feedback: Nice work" in text and "Project spec: no grade yet" in text
+            assert "DRAFT IN PROGRESS, NOT SUBMITTED" in text and "Lab 1: 18/20\n" in text
 
             text = await ok("api", "api_get", path="/learn/api/public/v1/users/me")
             assert '"userName": "student1"' in text

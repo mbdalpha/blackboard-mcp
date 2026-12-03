@@ -266,6 +266,8 @@ class Fake:
             if request.query_params.get("contentId"):
                 cols = cols[:1]
             return self.page(request, cols)
+        if p == "/v2/courses/_1_1/gradebook/columns/_g1/attempts":
+            return self.page(request, [{"id": "_a1", "status": "InProgress", "created": iso(NOW - timedelta(days=1))}])
         if p == "/v2/courses/_1_1/gradebook/users/_42_1":
             return self.page(request, [{"columnId": "_g2", "score": 18, "text": "18", "status": "Graded",
                                         "feedback": "<p>Nice work</p>"}])  # fmt: skip
